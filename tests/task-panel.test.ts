@@ -159,7 +159,7 @@ async function checkClippingAndStop(t: TestContext) {
   assert.equal(renders, rendersAtClose);
 }
 
-async function checkScrollbackAndPath(t: TestContext) {
+async function checkScrollbackAndDetails(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-bg-scroll-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const jobs: PanelTask[] = [
@@ -172,8 +172,13 @@ async function checkScrollbackAndPath(t: TestContext) {
     {
       id: "chosen",
       name: "Chosen job",
+      command: "npm test -- --watch",
+      pid: 4242,
+      cwd,
       outputPath: join(cwd, "chosen.log"),
+      resultPath: join(cwd, "chosen.json"),
       status: "running",
+      startedAt: new Date(Date.now() - 5000).toISOString(),
     },
   ];
   const path = jobs[1].outputPath;
@@ -197,6 +202,8 @@ async function checkScrollbackAndPath(t: TestContext) {
   await until(() => display().includes("entry 36"));
   assert.match(display(), /› [⠋⠙⠹⠸] Chosen job/);
   assert.match(display(), /LIVE/);
+  assert.match(display(), /p details/);
+  const baseHeight = panel.render(80).length;
 
   press("\x1b[5~"); // Page Up
   const earlier = display().match(/entry \d+/g);
@@ -212,14 +219,17 @@ async function checkScrollbackAndPath(t: TestContext) {
   assert.doesNotMatch(display(), /latest output/);
 
   press("p");
-  assert.match(display(), /Log path/);
-  assert.ok(display(180).includes(path));
-  const wrapped = panel
-    .render(20)
-    .slice(1, -3)
-    .map((line) => line.slice(1, -1).trim())
-    .join("");
-  assert.equal(wrapped, path);
+  assert.equal(panel.render(80).length, baseHeight);
+  const detailsWide = display(180);
+  assert.match(detailsWide, /Task details · Chosen job/);
+  assert.match(detailsWide, /Task ID:\s+chosen/);
+  assert.match(detailsWide, /Status:\s+[⠋⠙⠹⠸] running/);
+  assert.match(detailsWide, /Elapsed:\s+\d+s/);
+  assert.match(detailsWide, /PID:\s+4242/);
+  assert.ok(detailsWide.includes(path));
+  assert.ok(detailsWide.includes(jobs[1].resultPath!));
+  assert.match(detailsWide, /npm test -- --watch/);
+  assert.ok(panel.render(20).every((line) => visibleWidth(line) <= 20));
   press("\x1b");
   assert.match(display(), /PAUSED/);
   press("\x1b[F"); // End
@@ -580,8 +590,134 @@ async function checkExpandCommand(t: TestContext) {
   assert.match(display(), /› ✓ Long cmd/);
 }
 
+async function checkFullTaskDetailsView(t: TestContext) {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-bg-details-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const outputPath = join(cwd, "task.log");
+  const resultPath = join(cwd, "result.json");
+  await writeFile(outputPath, "build output\n");
+  const longCommand = Array.from({ length: 12 }, (_, i) => `echo \x1b[32mstep ${i + 1}\x1b[0m`).join("\n");
+  let jobs: PanelTask[] = [
+    {
+      id: "ab12cd34",
+      name: "Release build",
+      command: longCommand,
+      description: "Build and verify release artifacts",
+      pid: 9876,
+      cwd,
+      outputPath,
+      resultPath,
+      status: "running",
+      queuedAt: "2026-01-01T00:00:00.000Z",
+      startedAt: "2026-01-01T00:00:10.000Z",
+      after: ["dep00001"],
+      afterNames: { dep00001: "Lint" },
+      notifyOnCompletion: true,
+      triggerOnCompletion: false,
+    },
+  ];
+  const terminal = { rows: 20 };
+  const copied: string[] = [];
+  const panel = createTaskPanel(
+    {
+      terminal: terminal as Parameters<typeof createTaskPanel>[0]["terminal"],
+      requestRender() {
+        // Explicit rendering below.
+      },
+    },
+    { matches: () => false },
+    () => assert.fail("Panel closed"),
+    () => jobs,
+    () => Promise.reject(new Error("Unexpected stop")),
+    undefined,
+    undefined,
+    async (text) => {
+      copied.push(text);
+      await Promise.resolve();
+    },
+  );
+  t.after(() => panel.dispose());
+  const display = (width = 120) => panel.render(width).join("\n");
+  await until(() => display().includes("build output"));
+
+  panel.handleInput?.("p");
+  const topView = display();
+  assert.match(topView, /Task details · Release build/);
+  assert.match(topView, /Name:\s+Release build/);
+  assert.match(topView, /Task ID:\s+ab12cd34/);
+  assert.match(topView, /Status:\s+[⠋⠙⠹⠸] running/);
+  assert.match(topView, /Elapsed:\s+\d+/);
+  assert.match(topView, /PID:\s+9876/);
+  assert.match(topView, /Queued:\s+2026-01-01T00:00:00\.000Z/);
+  assert.match(topView, /Started:\s+2026-01-01T00:00:10\.000Z/);
+  assert.match(topView, /After:\s+Lint \(dep00001\)/);
+  assert.match(topView, new RegExp(`Cwd:\\s+${cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(topView, new RegExp(`Output:\\s+${outputPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(topView, new RegExp(`Result:\\s+${resultPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(topView, /Notify:\s+notify only \(no follow-up\)/);
+  assert.match(topView, /Esc\/p back/);
+  assert.match(topView, /y copy/);
+  assert.match(topView, /lines 1–\d+ of \d+/);
+
+  // Scroll down with j, PageDown, and End to inspect description and full untruncated command without ANSI escapes.
+  panel.handleInput?.("j");
+  assert.match(display(), /lines 2–\d+ of \d+/);
+  panel.handleInput?.("\x1b[6~"); // Page Down
+  const midView = display();
+  assert.match(midView, /Description:/);
+  assert.match(midView, /Build and verify release artifacts/);
+  assert.match(midView, /Command:/);
+  panel.handleInput?.("\x1b[F"); // End
+  const bottomView = display();
+  assert.match(bottomView, /echo step 12/);
+  assert.ok(!bottomView.includes("\x1b"));
+
+  // Mouse wheel and Home scroll back to the top.
+  const wheelUp = panel.handleMouse?.(mouseEvent({ type: "wheel", wheelDelta: -3 }));
+  assert.equal(wheelUp?.handled, true);
+  panel.handleInput?.("\x1b[H"); // Home
+  assert.match(display(), /Name:\s+Release build/);
+
+  // y copies the full command directly from details view, and another key clears the notice.
+  panel.handleInput?.("y");
+  await until(() => display().includes("Copied command"));
+  assert.deepEqual(copied, [longCommand]);
+  panel.handleInput?.("k");
+  assert.doesNotMatch(display(), /Copied command/);
+
+  // Task completion updates status, elapsed duration, finished timestamp, and error live while open.
+  jobs = [
+    {
+      ...jobs[0],
+      status: "failed",
+      finishedAt: "2026-01-01T00:02:25.000Z",
+      exitCode: 2,
+      error: "Timed out after 135s",
+      metadataError: "Disk full",
+    },
+  ];
+  await until(() => display().includes("✗ failed (exit 2)"));
+  const failedView = display();
+  assert.match(failedView, /Elapsed:\s+2m 15s/);
+  assert.match(failedView, /Finished:\s+2026-01-01T00:02:25\.000Z/);
+  assert.match(failedView, /Error:\s+Timed out after 135s/);
+  assert.match(failedView, /Metadata:\s+Disk full/);
+
+  // Tiny widths and heights stay within bounds cleanly.
+  assert.ok(panel.render(12).every((line) => visibleWidth(line) <= 12));
+  terminal.rows = 4;
+  assert.ok(panel.render(80).every((line) => visibleWidth(line) <= 80));
+  assert.match(display(80), /Esc\/p back/);
+  terminal.rows = 20;
+
+  // Pressing p again closes details view back to the log inspector.
+  panel.handleInput?.("p");
+  assert.match(display(), /Background Tasks/);
+  assert.match(display(), /build output/);
+}
+
 test("task panel marks clipped output and confirms stopping only the selected live job", posix, checkClippingAndStop);
-test("opens a job by ID, freezes scrollback, and shows its full log path", posix, checkScrollbackAndPath);
+test("opens a job by ID, freezes scrollback, and shows its task details", posix, checkScrollbackAndDetails);
 test(
   "applies theme styling, fills tall preview height, and shows job overflow count",
   posix,
@@ -594,3 +730,4 @@ test(
   checkQueuedTaskDisplayAndStop,
 );
 test("expands and collapses the selected task command inline with Enter", posix, checkExpandCommand);
+test("shows full scrollable task details with p, supports copying, and updates live", posix, checkFullTaskDetailsView);

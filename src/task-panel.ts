@@ -18,6 +18,7 @@ const TAIL_LINES = 2000;
 const MAX_JOB_ROWS = 5;
 const MAX_COMMAND_ROWS = 6;
 const MIN_PREVIEW_ROWS = 2;
+const DETAIL_LABEL_WIDTH = 11;
 const COPY_NOTICE_MS = 2000;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸"] as const;
 
@@ -25,7 +26,11 @@ export interface PanelTask {
   id: string;
   name: string;
   command?: string;
+  description?: string;
+  pid?: number;
+  cwd?: string;
   outputPath: string;
+  resultPath?: string;
   status: "queued" | "running" | "completed" | "failed" | "killed";
   queuedAt?: string;
   startedAt?: string;
@@ -33,7 +38,11 @@ export interface PanelTask {
   after?: string[];
   afterNames?: Record<string, string>;
   error?: string;
+  metadataError?: string;
   exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+  notifyOnCompletion?: boolean;
+  triggerOnCompletion?: boolean;
 }
 
 function isStoppableStatus(status: PanelTask["status"] | undefined): boolean {
@@ -41,6 +50,8 @@ function isStoppableStatus(status: PanelTask["status"] | undefined): boolean {
 }
 
 export type PanelTheme = Pick<Theme, "fg" | "bg" | "bold">;
+
+type PanelFgColor = Parameters<PanelTheme["fg"]>[0];
 
 type PanelTui = Pick<TUI, "terminal" | "requestRender">;
 type PanelKeys = Pick<KeybindingsManager, "matches">;
@@ -124,17 +135,23 @@ function emptyPanel(rows: number, theme: PanelTheme): BodyRow[] {
   return body;
 }
 
-function wrapCommandLines(command: string, textWidth: number, maxRows: number): { lines: string[]; overflow?: string } {
-  const normalized = command.replaceAll("\r\n", "\n").replaceAll("\r", "\n").replace(/\n+$/, "");
+function wrapMultilineText(text: string, width: number): string[] {
+  const normalized = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n").replace(/\n+$/, "");
+  const safeWidth = Math.max(1, width);
   const wrapped: string[] = [];
   for (const rawLine of normalized.split("\n")) {
-    const pieces = wrapTextWithAnsi(plainText(rawLine), textWidth);
+    const pieces = wrapTextWithAnsi(plainText(rawLine), safeWidth);
     if (pieces.length > 0) {
       wrapped.push(...pieces);
     } else {
       wrapped.push("");
     }
   }
+  return wrapped;
+}
+
+function wrapCommandLines(command: string, textWidth: number, maxRows: number): { lines: string[]; overflow?: string } {
+  const wrapped = wrapMultilineText(command, textWidth);
   if (wrapped.length <= maxRows) {
     return { lines: wrapped };
   }
@@ -147,6 +164,67 @@ function wrapCommandLines(command: string, textWidth: number, maxRows: number): 
   const hidden = wrapped.length - shown.length;
   const noun = hidden === 1 ? "line" : "lines";
   return { lines: shown, overflow: `… (${hidden} more ${noun})` };
+}
+
+function formatDetailField(
+  label: string,
+  value: string,
+  width: number,
+  theme: PanelTheme,
+  color: PanelFgColor = "toolOutput",
+): string[] {
+  const safeWidth = Math.max(1, width);
+  const tag = `${label}:`;
+  if (safeWidth < DETAIL_LABEL_WIDTH + 8) {
+    const wrapped = wrapMultilineText(value, safeWidth);
+    return [theme.fg("muted", tag), ...wrapped.map((line) => theme.fg(color, line))];
+  }
+  const wrapped = wrapMultilineText(value, safeWidth - DETAIL_LABEL_WIDTH);
+  const prefix = theme.fg("muted", tag.padEnd(DETAIL_LABEL_WIDTH));
+  const indent = " ".repeat(DETAIL_LABEL_WIDTH);
+  return wrapped.map((line, index) => `${index === 0 ? prefix : indent}${theme.fg(color, line)}`);
+}
+
+function formatDetailSection(label: string, value: string, width: number, theme: PanelTheme): string[] {
+  const safeWidth = Math.max(1, width);
+  const useIndent = safeWidth >= 10;
+  const indent = useIndent ? "  " : "";
+  const textWidth = useIndent ? safeWidth - 2 : safeWidth;
+  const wrapped = wrapMultilineText(value, textWidth);
+  return ["", theme.fg("muted", `${label}:`), ...wrapped.map((line) => `${indent}${theme.fg("toolOutput", line)}`)];
+}
+
+function exitSuffix(task: PanelTask): string {
+  if (task.signal) {
+    return ` (${task.signal})`;
+  }
+  if (task.exitCode != null) {
+    return ` (exit ${task.exitCode})`;
+  }
+  return "";
+}
+
+function formatElapsedDetail(task: PanelTask): string | undefined {
+  if (task.startedAt) {
+    return formatDuration(task.startedAt, task.finishedAt);
+  }
+  if (task.status === "queued" && task.queuedAt) {
+    return `${formatDuration(task.queuedAt)} (queued)`;
+  }
+  if (task.queuedAt && task.finishedAt) {
+    return `${formatDuration(task.queuedAt, task.finishedAt)} (queued, never started)`;
+  }
+  return undefined;
+}
+
+function formatNotifyDetail(task: PanelTask): string | undefined {
+  if (task.notifyOnCompletion === undefined) {
+    return undefined;
+  }
+  if (!task.notifyOnCompletion) {
+    return "disabled";
+  }
+  return task.triggerOnCompletion === false ? "notify only (no follow-up)" : "notify + follow-up";
 }
 
 async function loadTail(path: string): Promise<LogTail> {
@@ -173,8 +251,8 @@ class TaskPanel implements Component {
   private scrollBack?: number;
   private previewRows = 12;
   private expanded = false;
-  private pathOffset?: number;
-  private pathPage = { size: 1, lastStart: 0 };
+  private detailsOffset?: number;
+  private detailsPage = { size: 1, lastStart: 0 };
   private jobRowLayout: { startY: number; ids: (string | undefined)[] } = { startY: 0, ids: [] };
   private spinnerFrame = 0;
   private readonly timer: NodeJS.Timeout;
@@ -218,7 +296,7 @@ class TaskPanel implements Component {
     this.loaded = undefined;
     this.scrollBack = undefined;
     this.expanded = false;
-    this.pathOffset = undefined;
+    this.detailsOffset = undefined;
     this.confirmId = undefined;
     this.clearCopyNotice();
   }
@@ -281,7 +359,17 @@ class TaskPanel implements Component {
   }
 
   private tickSpinner() {
-    if (this.pathOffset !== undefined || !this.tasks.some((task) => task.status === "running")) {
+    if (this.detailsOffset !== undefined) {
+      const current = this.current();
+      if (current?.status === "running") {
+        this.spinnerFrame = (this.spinnerFrame + 1) % SPINNER_FRAMES.length;
+        this.tui.requestRender();
+      } else if (current?.status === "queued" && current.queuedAt) {
+        this.tui.requestRender();
+      }
+      return;
+    }
+    if (!this.tasks.some((task) => task.status === "running")) {
       return;
     }
     this.spinnerFrame = (this.spinnerFrame + 1) % SPINNER_FRAMES.length;
@@ -303,7 +391,7 @@ class TaskPanel implements Component {
       this.reading ||
       !task ||
       this.scrollBack !== undefined ||
-      this.pathOffset !== undefined ||
+      this.detailsOffset !== undefined ||
       (task === this.loaded && task.status !== "running")
     ) {
       return;
@@ -368,10 +456,10 @@ class TaskPanel implements Component {
       const title = this.theme.bold(this.theme.fg("toolTitle", "Background Tasks"));
       return frame(emptyPanel(rows, this.theme), width, framed, title, this.theme);
     }
-    if (this.pathOffset !== undefined) {
+    if (this.detailsOffset !== undefined) {
       this.jobRowLayout = { startY: 0, ids: [] };
-      const title = this.pathTitle(task);
-      const body = this.renderPath(task, rows, contentWidth, this.pathOffset, framed);
+      const title = this.detailsTitle(task);
+      const body = this.renderDetails(task, rows, contentWidth, this.detailsOffset, framed);
       return frame(body, width, framed, title, this.theme);
     }
     const title = this.jobsTitle(task);
@@ -397,37 +485,146 @@ class TaskPanel implements Component {
     return parts.join(this.theme.fg("dim", " · "));
   }
 
-  private pathTitle(task: PanelTask): string {
-    const heading = this.theme.bold(this.theme.fg("toolTitle", "Log path"));
+  private detailsTitle(task: PanelTask): string {
+    const heading = this.theme.bold(this.theme.fg("toolTitle", "Task details"));
     const name = this.theme.fg("muted", plainText(task.name));
     return `${heading}${this.theme.fg("dim", " · ")}${name}`;
   }
 
-  private renderPath(task: PanelTask, rows: number, width: number, offset: number, framed: boolean): BodyRow[] {
+  private detailStatus(task: PanelTask): { text: string; color: PanelFgColor } {
+    const stopping = this.stopping.has(task.id);
+    if (task.status === "running") {
+      return stopping
+        ? { text: "◌ running (stopping)", color: "warning" }
+        : { text: `${SPINNER_FRAMES[this.spinnerFrame]} running`, color: "accent" };
+    }
+    if (task.status === "queued") {
+      return stopping ? { text: "◌ queued (stopping)", color: "warning" } : { text: "◷ queued", color: "muted" };
+    }
+    if (task.status === "completed") {
+      return { text: `✓ completed${exitSuffix(task)}`, color: "success" };
+    }
+    if (task.status === "failed") {
+      return { text: `✗ failed${exitSuffix(task)}`, color: "error" };
+    }
+    return { text: `■ killed${exitSuffix(task)}`, color: "muted" };
+  }
+
+  private detailFields(task: PanelTask): { label: string; value: string; color?: PanelFgColor }[] {
+    const status = this.detailStatus(task);
+    const fields: { label: string; value: string; color?: PanelFgColor }[] = [
+      { label: "Name", value: task.name, color: "text" },
+      { label: "Task ID", value: task.id },
+      { label: "Status", value: status.text, color: status.color },
+    ];
+    const elapsed = formatElapsedDetail(task);
+    if (elapsed) {
+      fields.push({ label: "Elapsed", value: elapsed });
+    }
+    if (task.pid !== undefined) {
+      fields.push({ label: "PID", value: String(task.pid) });
+    }
+    this.appendTimingAndLinks(task, fields);
+    this.appendPathsAndErrors(task, fields);
+    return fields;
+  }
+
+  private appendTimingAndLinks(task: PanelTask, fields: { label: string; value: string; color?: PanelFgColor }[]) {
+    if (task.queuedAt) {
+      fields.push({ label: "Queued", value: task.queuedAt });
+    }
+    if (task.startedAt) {
+      fields.push({ label: "Started", value: task.startedAt });
+    }
+    if (task.finishedAt) {
+      fields.push({ label: "Finished", value: task.finishedAt });
+    }
+    if (task.after?.length) {
+      const deps = task.after.map((id) => this.dependencyLabel(task, id)).join(", ");
+      fields.push({ label: "After", value: deps });
+    }
+  }
+
+  private appendPathsAndErrors(task: PanelTask, fields: { label: string; value: string; color?: PanelFgColor }[]) {
+    if (this.stopError?.id === task.id) {
+      fields.push({ label: "Error", value: this.stopError.message, color: "error" });
+    } else if (task.error) {
+      fields.push({ label: "Error", value: task.error, color: "error" });
+    }
+    if (task.metadataError) {
+      fields.push({ label: "Metadata", value: task.metadataError, color: "warning" });
+    }
+    if (task.cwd) {
+      fields.push({ label: "Cwd", value: task.cwd });
+    }
+    fields.push({ label: "Output", value: task.outputPath });
+    if (task.resultPath) {
+      fields.push({ label: "Result", value: task.resultPath });
+    }
+    const notify = formatNotifyDetail(task);
+    if (notify) {
+      fields.push({ label: "Notify", value: notify });
+    }
+  }
+
+  private detailLines(task: PanelTask, width: number): string[] {
+    const lines: string[] = [];
+    for (const field of this.detailFields(task)) {
+      lines.push(...formatDetailField(field.label, field.value, width, this.theme, field.color));
+    }
+    if (task.description?.trim()) {
+      lines.push(...formatDetailSection("Description", task.description, width, this.theme));
+    }
+    if (task.command?.trim()) {
+      lines.push(...formatDetailSection("Command", task.command, width, this.theme));
+    }
+    return lines;
+  }
+
+  private detailsFooter(task: PanelTask, start: number, end: number, total: number, width: number): string {
+    if (this.copyNotice?.id === task.id) {
+      return this.copyNotice.ok
+        ? this.theme.fg("success", `✓ ${this.copyNotice.text}`)
+        : this.theme.fg("error", this.copyNotice.text);
+    }
+    const hints = [formatHint(this.theme, "Esc/p", "back")];
+    if (this.canExpand(task)) {
+      hints.push(formatHint(this.theme, "y", "copy"));
+    }
+    const scrollable = start > 0 || end < total;
+    if (scrollable) {
+      hints.push(formatHint(this.theme, "↑/↓/PgUp/PgDn", "scroll"));
+    }
+    const left = joinHints(this.theme, hints);
+    const right = scrollable ? this.theme.fg("muted", `lines ${start + 1}–${end} of ${total}`) : "";
+    return splitRow(left, right, width);
+  }
+
+  private renderDetails(task: PanelTask, rows: number, width: number, offset: number, framed: boolean): BodyRow[] {
     const body: BodyRow[] = [];
     if (!framed && rows >= 3) {
-      body.push(lineRow(this.theme.bold(this.theme.fg("toolTitle", "Log path"))));
+      body.push(lineRow(this.theme.bold(this.theme.fg("toolTitle", "Task details"))));
     }
     const showDivider = rows - body.length >= 3;
     const footerRows = showDivider ? 2 : 1;
     const size = Math.max(1, rows - body.length - footerRows);
-    const lines = wrapTextWithAnsi(plainText(task.outputPath), Math.max(1, width));
+    const lines = this.detailLines(task, width);
     const lastStart = Math.max(0, lines.length - size);
-    this.pathPage = { size, lastStart };
+    this.detailsPage = { size, lastStart };
     const start = Math.min(offset, lastStart);
+    const end = Math.min(lines.length, start + size);
     if (rows > 1) {
-      for (const line of lines.slice(start, start + size)) {
-        body.push(lineRow(this.theme.fg("toolOutput", line)));
+      for (const line of lines.slice(start, end)) {
+        body.push(lineRow(line));
+      }
+      for (let i = end - start; i < size; i++) {
+        body.push(lineRow(""));
       }
     }
     if (showDivider) {
       body.push({ kind: "divider" });
     }
-    const hints = [formatHint(this.theme, "Esc/p", "back")];
-    if (lastStart > 0) {
-      hints.push(formatHint(this.theme, "PgUp/PgDn", "scroll"));
-    }
-    body.push(lineRow(joinHints(this.theme, hints)));
+    body.push(lineRow(this.detailsFooter(task, start, end, lines.length, width)));
     return body;
   }
 
@@ -603,7 +800,7 @@ class TaskPanel implements Component {
     if (this.canStop(task)) {
       hints.push(formatHint(this.theme, "x", "stop"));
     }
-    hints.push(formatHint(this.theme, "p", "path"), formatHint(this.theme, "PgUp/PgDn", "scroll"));
+    hints.push(formatHint(this.theme, "p", "details"), formatHint(this.theme, "PgUp/PgDn", "scroll"));
     if (this.scrollBack !== undefined) {
       hints.push(formatHint(this.theme, "End", "resume"));
     }
@@ -684,8 +881,8 @@ class TaskPanel implements Component {
       return;
     }
     const cancel = matchesKey(data, "escape") || this.keys.matches(data, "tui.select.cancel");
-    if (this.pathOffset !== undefined) {
-      this.handlePathInput(data, cancel, this.pathOffset);
+    if (this.detailsOffset !== undefined) {
+      this.handleDetailsInput(data, cancel, this.detailsOffset);
       return;
     }
     if (this.confirmId) {
@@ -703,22 +900,47 @@ class TaskPanel implements Component {
     }
   }
 
-  private handlePathInput(data: string, cancel: boolean, offset: number) {
-    const { size, lastStart } = this.pathPage;
-    const start = Math.min(offset, lastStart);
-    if (cancel || matchesKey(data, "p")) {
-      this.pathOffset = undefined;
-    } else if (matchesKey(data, "pageUp")) {
-      this.pathOffset = Math.max(0, start - size);
-    } else if (matchesKey(data, "pageDown")) {
-      this.pathOffset = Math.min(lastStart, start + size);
-    } else if (matchesKey(data, "end")) {
-      this.pathOffset = lastStart;
-    } else if (matchesKey(data, "home")) {
-      this.pathOffset = 0;
-    } else {
+  private nextDetailsOffset(data: string, start: number, size: number, lastStart: number): number | undefined {
+    if (this.keys.matches(data, "tui.select.up") || matchesKey(data, "up") || matchesKey(data, "k")) {
+      return Math.max(0, start - 1);
+    }
+    if (this.keys.matches(data, "tui.select.down") || matchesKey(data, "down") || matchesKey(data, "j")) {
+      return Math.min(lastStart, start + 1);
+    }
+    if (matchesKey(data, "pageUp")) {
+      return Math.max(0, start - size);
+    }
+    if (matchesKey(data, "pageDown")) {
+      return Math.min(lastStart, start + size);
+    }
+    if (matchesKey(data, "home")) {
+      return 0;
+    }
+    if (matchesKey(data, "end")) {
+      return lastStart;
+    }
+    return undefined;
+  }
+
+  private handleDetailsInput(data: string, cancel: boolean, offset: number) {
+    const task = this.current();
+    if (task && matchesKey(data, "y") && this.canExpand(task)) {
+      void this.copySelectedCommand(task);
       return;
     }
+    if (cancel || matchesKey(data, "p")) {
+      this.detailsOffset = undefined;
+      this.clearCopyNotice();
+      this.redraw();
+      return;
+    }
+    const { size, lastStart } = this.detailsPage;
+    const next = this.nextDetailsOffset(data, Math.min(offset, lastStart), size, lastStart);
+    if (next === undefined) {
+      return;
+    }
+    this.detailsOffset = next;
+    this.clearCopyNotice();
     this.redraw();
   }
 
@@ -744,7 +966,7 @@ class TaskPanel implements Component {
     } else if (matchesKey(data, "x") && this.canStop(task)) {
       this.confirmId = task.id;
     } else if (matchesKey(data, "p")) {
-      this.pathOffset = 0;
+      this.detailsOffset = 0;
     } else if (matchesKey(data, "pageUp") && this.loaded?.id === task.id && this.preview.lines.length) {
       this.scrollBack = Math.min(
         Math.max(0, this.preview.lines.length - this.previewRows),
@@ -779,13 +1001,13 @@ class TaskPanel implements Component {
     if (delta === 0 || this.confirmId) {
       return { handled: true, render: false };
     }
-    if (this.pathOffset !== undefined) {
-      const current = Math.min(this.pathOffset, this.pathPage.lastStart);
-      const next = Math.max(0, Math.min(this.pathPage.lastStart, current + delta));
+    if (this.detailsOffset !== undefined) {
+      const current = Math.min(this.detailsOffset, this.detailsPage.lastStart);
+      const next = Math.max(0, Math.min(this.detailsPage.lastStart, current + delta));
       if (next === current) {
         return { handled: true, render: false };
       }
-      this.pathOffset = next;
+      this.detailsOffset = next;
       return { handled: true };
     }
     return this.scrollPreview(delta);
@@ -822,7 +1044,7 @@ class TaskPanel implements Component {
   }
 
   private handlePress(y: number): TuiMouseEventResult | undefined {
-    if (this.confirmId || this.pathOffset !== undefined) {
+    if (this.confirmId || this.detailsOffset !== undefined) {
       return undefined;
     }
     const index = y - this.jobRowLayout.startY;
